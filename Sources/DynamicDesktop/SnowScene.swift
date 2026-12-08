@@ -20,13 +20,18 @@ struct Item {
     var radius: CGFloat { emoji.isEmpty ? 13 : 15 }
 }
 
-final class Scene: NSView {
+final class Scene {
     static let pets = ["🐶", "🐧", "🦌", "🍪", "🐻‍❄️", "🧝"]
     let geometry: DesktopGeometry = MacGeometry()
     let screen: CGRect
+    var bounds: CGRect
+    var density = 65.0
+    private var appliedFlakeCount = 0
+    var glow = 0.75
+    var hue: CGFloat?
     let floor = UInt32.max
     var ledges: [Ledge] = []
-    private var bottomDock: Ledge?
+    private(set) var bottomDock: Ledge?
     var banks: [UInt32: [Int: CGFloat]] = [:]
     var snow: [Snow] = []
     var items: [Item] = []
@@ -54,21 +59,17 @@ final class Scene: NSView {
     var chime: (() -> Void)?
     var time = 0.0
     var frameCount = 0
-    var emission = 0.0
     var oldPointer: CGPoint?
     var pressed = false
     var held: Int?
     var release = CGVector.zero
     var rolled = 0.0
-    var lastFrame = ProcessInfo.processInfo.systemUptime
 
     init(display: NSScreen, primaryHeight: CGFloat) {
         screen = CGRect(x: display.frame.minX, y: primaryHeight - display.frame.maxY,
                         width: display.frame.width, height: display.frame.height)
-        super.init(frame: CGRect(origin: .zero, size: display.frame.size))
+        bounds = CGRect(origin: .zero, size: display.frame.size)
     }
-    required init?(coder: NSCoder) { nil }
-    override var isFlipped: Bool { true }
 
     func burst(_ p: CGPoint, _ count: Int, push: CGFloat = 0) {
         for _ in 0..<min(count, max(0, 4800 - snow.count)) {
@@ -156,24 +157,47 @@ final class Scene: NSView {
         return hit
     }
 
-    func tick() {
-        let now = ProcessInfo.processInfo.systemUptime
-        let dt = min(0.05, now - lastFrame)
-        lastFrame = now
+    func syncDensity() -> Bool {
+        let areaScale = sqrt(bounds.width * bounds.height / (1512 * 982))
+        let count = Int((2.9 * density * sqrt(strength / 300) * areaScale).rounded())
+        let target = min(1000, max(0, count))
+        guard target != appliedFlakeCount else { return false }
+
+        appliedFlakeCount = target
+        var remaining = target
+        snow.removeAll { flake in
+            guard flake.depth < 3 else { return false }
+            remaining -= 1
+            return remaining < 0
+        }
+        replenishSnow(throughoutScreen: true)
+        return true
+    }
+
+    private func replenishSnow(throughoutScreen: Bool = false) {
+        let activeCount = snow.reduce(0) { $0 + ($1.depth < 3 ? 1 : 0) }
+        let missing = appliedFlakeCount - activeCount
+        guard missing > 0 else { return }
+
+        for index in 0..<missing {
+            let layer = Int.random(in: 0...2)
+            let y = throughoutScreen
+                ? bounds.height * (CGFloat(index) + .random(in: 0..<1)) / CGFloat(missing)
+                : CGFloat.random(in: -35 ... -6)
+            snow.append(Snow(point: CGPoint(x: .random(in: 0...bounds.width), y: y),
+                             velocity: CGVector(dx: .random(in: -14...14),
+                                                dy: .random(in: 27...47) + CGFloat(layer) * 20),
+                             depth: layer, scale: .random(in: 0.72...1.28) * (0.49 + CGFloat(layer) * 0.25),
+                             crystal: layer == 2 && Int.random(in: 0...4) == 0,
+                             phase: .random(in: 0...(2 * .pi))))
+        }
+    }
+
+    func tick(delta dt: Double, pointer: CGPoint, down: Bool) {
+        guard bounds.width > 0, bounds.height > 0 else { return }
         time += dt
         frameCount += 1
         if frameCount % 6 == 1 { refreshLedges() }
-        emission += strength * 0.50 * dt
-        while emission >= 1 && snow.count < 4800 {
-            emission -= 1
-            let layer = Int.random(in: 0...2)
-            snow.append(Snow(point: CGPoint(x: .random(in: 0...bounds.width), y: -10),
-                             velocity: CGVector(dx: .random(in: -12...12),
-                                                dy: .random(in: 29...55) + CGFloat(layer) * 32),
-                             depth: layer, scale: .random(in: 0.65...1.30) * (0.5 + CGFloat(layer) * 0.3),
-                             crystal: Int.random(in: 0...3) == 0, phase: .random(in: 0...6.28)))
-        }
-        emission = min(emission, 1)
         var alive: [Snow] = []
         for var flake in snow {
             let previous = flake.point.y
@@ -201,20 +225,17 @@ final class Scene: NSView {
             } else if flake.point.y < bounds.height + 25 { alive.append(flake) }
         }
         snow = alive
+        replenishSnow()
         flashes.removeAll { time - $0.1 > 0.7 }
-        handlePointer(dt)
+        handlePointer(dt, point: pointer, down: down)
         moveItems(dt)
         moveDecor(dt)
-        needsDisplay = true
     }
 
-    func handlePointer(_ dt: Double) {
-        guard let global = CGEvent(source: nil)?.location else { return }
-        let p = CGPoint(x: global.x - screen.minX, y: global.y - screen.minY)
+    func handlePointer(_ dt: Double, point p: CGPoint, down: Bool) {
         let old = oldPointer ?? p
         let dx = p.x - old.x
         let dy = p.y - old.y
-        let down = NSEvent.pressedMouseButtons & 1 == 1
         if down && !pressed {
             held = items.indices.reversed().first {
                 let item = items[$0]
@@ -420,159 +441,4 @@ final class Scene: NSView {
                 min(bounds.width - 35, (dock?.rect.maxX ?? bounds.width - 81) + 43)]
     }
 
-    func dot(_ x: CGFloat, _ y: CGFloat, _ radius: CGFloat, _ color: NSColor) {
-        color.setFill()
-        NSBezierPath(ovalIn: CGRect(x: x - radius, y: y - radius, width: 2 * radius, height: 2 * radius)).fill()
-    }
-
-    func icon(_ text: String, _ x: CGFloat, _ y: CGFloat, _ size: CGFloat) {
-        let label = NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: size)])
-        label.draw(at: CGPoint(x: x - label.size().width / 2, y: y - label.size().height / 2))
-    }
-
-    func lightString(_ rect: CGRect) {
-        let colors: [[NSColor]] = [[.systemRed, .systemGreen, .systemYellow],
-                                  [.cyan, .systemBlue, .white],
-                                  [.systemPink, .systemPurple, .systemOrange],
-                                  [.white, .systemYellow, .systemOrange]]
-        let start = max(0, rect.minX)
-        let end = min(bounds.width, rect.maxX)
-        guard start < end else { return }
-        for (i, x) in stride(from: start + 8, to: end, by: 24).enumerated() {
-            let y = rect.minY + 4 + sin(CGFloat(i) * 0.5) * 3
-            let alpha = 0.54 + 0.35 * sin(time * 2.6 + CGFloat(i) * 0.55)
-            let color = colors[palette][i % 3]
-            dot(x, y, 7, color.withAlphaComponent(alpha * 0.24))
-            dot(x, y, 2.9, color.withAlphaComponent(alpha))
-        }
-    }
-
-    override func draw(_ dirtyRect: CGRect) {
-        NSColor.clear.setFill()
-        dirtyRect.fill(using: .copy)
-        for flake in snow {
-            let p = flake.point
-            let radius = flakeSize * flake.scale * (0.67 + 0.44 * max(0, min(1, p.y / bounds.height)))
-            let alpha = [0.38, 0.64, 0.89, 0.82][flake.depth]
-            let color = NSColor(calibratedRed: 1, green: 0.95, blue: 0.84, alpha: alpha)
-            if flake.crystal && radius > 1.8 {
-                let path = NSBezierPath()
-                path.lineWidth = 0.75
-                for ray in 0..<6 {
-                    let angle = CGFloat(ray) * .pi / 3 + flake.phase + time * 0.3
-                    let x = cos(angle) * radius
-                    let y = sin(angle) * radius
-                    path.move(to: p)
-                    path.line(to: CGPoint(x: p.x + x * 1.55, y: p.y + y * 1.55))
-                    for side in [-1.0, 1.0] {
-                        path.move(to: CGPoint(x: p.x + x, y: p.y + y))
-                        path.line(to: CGPoint(x: p.x + 0.52 * (x - y * side), y: p.y + 0.52 * (y + x * side)))
-                    }
-                }
-                color.setStroke()
-                path.stroke()
-            } else {
-                dot(p.x, p.y, radius * 1.6, color.withAlphaComponent(alpha * 0.13))
-                dot(p.x, p.y, radius, color)
-            }
-        }
-        for ledge in ledges {
-            for (bin, value) in banks[ledge.id] ?? [:] {
-                let height = min(value, thickness)
-                let start = ledge.rect.minX + CGFloat(bin) * 8
-                var left = start
-                var right = min(start + 9, ledge.rect.maxX)
-                if ledge.id == floor, let dock = bottomDock {
-                    if start + 4 < dock.rect.minX { right = min(right, dock.rect.minX) }
-                    else { left = max(left, dock.rect.maxX) }
-                }
-                guard right > left else { continue }
-                let y = top(ledge, (left + right) / 2)
-                NSColor(calibratedRed: 1, green: 0.97, blue: 0.91, alpha: 0.95).setFill()
-                NSBezierPath(roundedRect: CGRect(x: left, y: y - height, width: right - left,
-                                                 height: height + 1), xRadius: 4, yRadius: 4).fill()
-            }
-            if lights && !ledge.dock && ledge.id != floor { lightString(ledge.rect) }
-        }
-        if lights { lightString(CGRect(x: 0, y: 28, width: bounds.width, height: 1)) }
-        for (point, start) in flashes {
-            let alpha = max(0, 1 - (time - start) / 0.7)
-            dot(point.x, point.y, 6, NSColor.systemYellow.withAlphaComponent(alpha * 0.18))
-            dot(point.x, point.y, 1.6, NSColor.systemYellow.withAlphaComponent(alpha))
-        }
-        for item in items {
-            let p = item.p
-            if item.emoji.isEmpty {
-                for layer in 0..<item.stack { dot(p.x, p.y - CGFloat(layer) * 17, 13 - CGFloat(layer) * 2, .white) }
-                if item.stack == 3 {
-                    dot(p.x - 3, p.y - 36, 1.1, .black)
-                    dot(p.x + 3, p.y - 36, 1.1, .black)
-                    NSColor.systemOrange.setFill()
-                    let carrot = NSBezierPath()
-                    carrot.move(to: CGPoint(x: p.x, y: p.y - 34))
-                    carrot.line(to: CGPoint(x: p.x + 12, y: p.y - 31))
-                    carrot.line(to: CGPoint(x: p.x, y: p.y - 30))
-                    carrot.fill()
-                    NSColor.systemRed.setFill()
-                    CGRect(x: p.x - 9, y: p.y - 26, width: 18, height: 4).fill()
-                    CGRect(x: p.x + 5, y: p.y - 24, width: 4, height: 10).fill()
-                }
-            } else {
-                if item.wall != nil, let context = NSGraphicsContext.current?.cgContext {
-                    let ladderX = p.x - CGFloat(item.wallSide) * 12
-                    NSColor.systemRed.withAlphaComponent(0.75).setFill()
-                    for rung in 0..<5 {
-                        CGRect(x: ladderX - 5, y: p.y + CGFloat(rung) * 8,
-                               width: 10, height: 2).fill()
-                    }
-                    icon("🎀", ladderX, p.y - 15, 14)
-                    context.saveGState()
-                    context.translateBy(x: p.x, y: p.y)
-                    context.rotate(by: CGFloat(item.wallSide) * .pi / 2)
-                    icon(item.emoji, 0, 0, 28)
-                    context.restoreGState()
-                } else {
-                    icon(item.emoji, p.x, p.y, item.emoji == "✨" ? 13 : 28)
-                }
-                if Self.pets.contains(item.emoji) && item.wall == nil && item.support == nil && abs(item.v.dy) >= 150 {
-                    icon("🪂", p.x, p.y - 25, 22)
-                }
-            }
-        }
-        if trees {
-            let size = CGFloat(43 + gifts * 3)
-            for x in treePositions() {
-                icon("🎄", x, bounds.height - size * 0.61, size)
-                for i in 0..<gifts {
-                    icon("🎁", x + CGFloat(i % 3 - 1) * 11, bounds.height - 11 - CGFloat(i / 3) * 9, 11)
-                }
-            }
-        }
-        if let x = truck {
-            let y = truckTop - 14
-            func covered(_ y: CGFloat) -> Bool {
-                ledges.contains { $0.dock && $0.id != truckLedge && $0.rect.contains(CGPoint(x: x, y: y)) }
-            }
-            let behind = covered(y - 5)
-            let color: [NSColor] = [.systemYellow, .systemRed, .systemBrown, .systemTeal]
-            color[truckPaint].withAlphaComponent(behind ? 0.37 : 1).setFill()
-            NSBezierPath(roundedRect: CGRect(x: x - 22, y: y - 9, width: 40, height: 16),
-                         xRadius: 4, yRadius: 4).fill()
-            NSColor.white.withAlphaComponent(behind ? 0.21 : 0.85).setFill()
-            CGRect(x: x - 2, y: y - 8, width: 12, height: 6).fill()
-            NSColor.gray.withAlphaComponent(behind ? 0.43 : 1).setFill()
-            CGRect(x: x + 17, y: y, width: 11, height: 10).fill()
-            let wheel = NSColor.darkGray.withAlphaComponent(covered(y + 10) ? 0.4 : 1)
-            dot(x - 12, y + 10, 5, wheel)
-            dot(x + 10, y + 10, 5, wheel)
-        }
-        let phase = time.truncatingRemainder(dividingBy: 50)
-        if sleigh && phase >= 9 {
-            let x = (phase - 9) * 210 - 130
-            if x < bounds.width + 170 {
-                icon("🎅🛷", x, 66, 26)
-                for i in 1...4 { icon("🦌", x + CGFloat(i) * 27 + 12, 64, 19) }
-            }
-        }
-    }
 }

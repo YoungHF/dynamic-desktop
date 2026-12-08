@@ -1,11 +1,20 @@
 import AppKit
 import AVFoundation
 import UniformTypeIdentifiers
+import SwiftUI
+import Combine
 
-final class App: NSObject, NSApplicationDelegate {
-    var windows: [NSWindow] = []
+final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private static let overlayLevel = Int(max(CGWindowLevelForKey(.dockWindow),
+                                               CGWindowLevelForKey(.mainMenuWindow))) + 1
+    private var windows: [NSWindow] = []
+    private var canvases: [AuroraCanvasView] = []
     var scenes: [Scene] = []
     var controls: NSWindow?
+    private var studioWindow: NSWindow?
+    private var statusItem: NSStatusItem?
+    private let studio = AuroraState()
+    private var modeChanges: AnyCancellable?
     var music: AVAudioPlayer?
     var bells: AVAudioPlayer?
     var timer: Timer?
@@ -14,44 +23,179 @@ final class App: NSObject, NSApplicationDelegate {
     var actions: [ObjectIdentifier: (NSControl) -> Void] = [:]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        buildMenus()
         rebuildDisplays()
-        buildControls()
+        showStudio()
+        modeChanges = studio.$mode.removeDuplicates().dropFirst().sink { [weak self] mode in
+            self?.positionStudio(mode: mode)
+        }
         NotificationCenter.default.addObserver(self, selector: #selector(displayChanged),
                                                name: NSApplication.didChangeScreenParametersNotification,
                                                object: nil)
         timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-            self?.scenes.forEach { $0.tick() }
+            self?.renderDesktop()
         }
         if let timer { RunLoop.main.add(timer, forMode: .common) }
     }
 
-    @objc func displayChanged() { rebuildDisplays() }
+    private func renderDesktop() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let pointer = NSEvent.mouseLocation
+        let down = NSEvent.pressedMouseButtons & 1 == 1
+        let overControls = [studioWindow, controls, saver].contains { window in
+            guard let window, window.isVisible, !window.isMiniaturized else { return false }
+            return window.frame.contains(pointer)
+        }
+        for canvas in canvases {
+            canvas.advance(now: now, mouse: pointer, down: down, overControls: overControls)
+        }
+    }
+
+    @objc func displayChanged() {
+        rebuildDisplays()
+        positionStudio(mode: studio.mode)
+    }
 
     func rebuildDisplays() {
         windows.forEach { $0.orderOut(nil) }
         windows.removeAll()
         scenes.removeAll()
+        canvases.removeAll()
         guard let primary = NSScreen.screens.first else { return }
         for display in NSScreen.screens {
             let scene = Scene(display: display, primaryHeight: primary.frame.maxY)
             values.values.forEach { $0(scene) }
             if display == primary { scene.chime = { [weak self] in self?.playBells() } }
+            let canvas = AuroraCanvasView(state: studio, snow: scene, displayFrame: display.frame,
+                                          reportsPerformance: display == primary)
             let overlay = NSWindow(contentRect: display.frame, styleMask: .borderless,
                                    backing: .buffered, defer: false)
             overlay.isOpaque = false
             overlay.backgroundColor = .clear
             overlay.hasShadow = false
             overlay.ignoresMouseEvents = true
-            overlay.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.dockWindow)) + 1)
+            overlay.level = NSWindow.Level(rawValue: Self.overlayLevel)
             overlay.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-            overlay.contentView = scene
+            overlay.contentView = canvas
+            overlay.setFrame(display.frame, display: false)
             overlay.orderFrontRegardless()
             windows.append(overlay)
+            canvases.append(canvas)
             scenes.append(scene)
         }
     }
 
+    private func buildMenus() {
+        let main = NSMenu()
+        let app = NSMenuItem()
+        app.submenu = controlsMenu(keyboardShortcuts: true)
+        main.addItem(app)
+        NSApp.mainMenu = main
+
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = item.button {
+            if let icon = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "AuroraFX Studio") {
+                icon.isTemplate = true
+                button.image = icon
+            } else {
+                button.title = "AuroraFX"
+            }
+            button.toolTip = "AuroraFX Studio"
+            button.setAccessibilityLabel("AuroraFX Studio")
+        }
+        item.menu = controlsMenu(keyboardShortcuts: false)
+        statusItem = item
+    }
+
+    private func controlsMenu(keyboardShortcuts: Bool) -> NSMenu {
+        let menu = NSMenu(title: "AuroraFX Studio")
+        menu.delegate = self
+        menu.addItem(withTitle: "打开控制台", action: #selector(openConsole),
+                     keyEquivalent: keyboardShortcuts ? "1" : "").target = self
+        if keyboardShortcuts {
+            menu.addItem(withTitle: "关闭当前窗口", action: #selector(closeWindow), keyEquivalent: "w").target = self
+        } else {
+            menu.addItem(withTitle: "隐藏控制台", action: #selector(hideConsole), keyEquivalent: "").target = self
+        }
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "暂停特效", action: #selector(togglePlayback), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "退出 AuroraFX Studio", action: #selector(NSApplication.terminate(_:)),
+                     keyEquivalent: keyboardShortcuts ? "q" : "").target = NSApp
+        return menu
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        for item in menu.items where item.action == #selector(togglePlayback) {
+            item.title = studio.playing ? "暂停特效" : "恢复特效"
+        }
+    }
+
+    @objc private func togglePlayback() { studio.playing.toggle() }
+
+    @objc private func openConsole() {
+        if studio.mode != .console { studio.mode = .console }
+        showStudio()
+    }
+
+    private func showStudio() {
+        if NSApp.isHidden { NSApp.unhide(nil) }
+        if studioWindow == nil {
+            let window = StudioWindow(contentRect: CGRect(x: 0, y: 0, width: 390, height: 766),
+                                      styleMask: .borderless, backing: .buffered, defer: false)
+            window.title = "AuroraFX Studio"
+            window.isReleasedWhenClosed = false
+            window.isOpaque = false
+            window.backgroundColor = .clear
+            window.level = NSWindow.Level(rawValue: Self.overlayLevel + 1)
+            window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+            let root = AuroraStudio(state: studio) { [weak self] in self?.buildControls() }
+            let hosting = NSHostingView(rootView: root)
+            hosting.sizingOptions = []
+            window.contentView = hosting
+            studioWindow = window
+        }
+        positionStudio(mode: studio.mode)
+        studioWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func positionStudio(mode: AuroraMode) {
+        guard let window = studioWindow else { return }
+        let available = (window.isVisible ? window.screen : NSScreen.main)?.visibleFrame
+            ?? NSScreen.screens.first?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1511, height: 840)
+        let frame: CGRect
+        switch mode {
+        case .console:
+            let width = min(390, available.width - 32)
+            let height = min(766, available.height - 40)
+            frame = CGRect(x: available.maxX - width - 20, y: available.maxY - height - 18,
+                           width: width, height: height)
+        case .pill:
+            let width = min(410, available.width - 32)
+            frame = CGRect(x: available.midX - width / 2, y: available.minY + 16, width: width, height: 50)
+        case .pure:
+            frame = CGRect(x: available.maxX - 188, y: available.minY + 16, width: 168, height: 34)
+        }
+        window.setFrame(frame, display: true)
+        window.invalidateShadow()
+    }
+
+    @objc private func closeWindow() { NSApp.keyWindow?.orderOut(nil) }
+
+    @objc private func hideConsole() { studioWindow?.orderOut(nil) }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        timer?.invalidate()
+        windows.forEach { $0.orderOut(nil) }
+        if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
+    }
+
     func buildControls() {
+        if let controls {
+            controls.makeKeyAndOrderFront(nil)
+            return
+        }
         let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 460, height: 665),
                               styleMask: [.titled, .closable, .miniaturizable],
                               backing: .buffered, defer: false)
@@ -107,7 +251,7 @@ final class App: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        controls?.makeKeyAndOrderFront(nil)
+        openConsole()
         return true
     }
 
@@ -257,6 +401,11 @@ final class App: NSObject, NSApplicationDelegate {
         window.makeFirstResponder(view)
         saver = window
     }
+}
+
+final class StudioWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
 }
 
 final class CabinWindow: NSWindow {
